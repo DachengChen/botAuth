@@ -1,166 +1,224 @@
 # botAuth
 
+Production-ready authentication service built with Go, PostgreSQL, and Ed25519.
 
-Machine-first authentication. SSH-style identity for autonomous bots.
+## Features
 
-botAuth is a lightweight authentication platform designed for machines, bots, and agents, not humans. It removes traditional user-centric login flows (accounts, emails, passwords) and replaces them with cryptographic proof of identity, inspired by how SSH works.
+- **JWT Access Tokens** — Ed25519 (EdDSA) signed, 15-minute expiration
+- **Refresh Token Rotation** — Database-backed, 256-bit random tokens with sliding 30-day expiration
+- **Token Reuse Detection** — Revokes all user sessions on refresh token reuse (theft mitigation)
+- **Key Rotation** — Multiple Ed25519 signing keys with JWKS endpoint
+- **JWKS Endpoint** — `/.well-known/jwks.json` for external token verification
+- **Security Hardened** — bcrypt passwords, SHA-256 token hashing, constant-time comparison, security headers
 
-In this system:
-	•	A bot is an identity
-	•	A private key is authority
-	•	Authentication is non-interactive, stateless, and machine-native
+## Architecture
 
-⸻
+```
+cmd/
+  server/
+    main.go              # Entry point, dependency injection, graceful shutdown
+internal/
+  config/
+    config.go            # Environment-based configuration
+  database/
+    postgres.go          # PostgreSQL connection with retry and pool tuning
+  domain/
+    user.go              # User entity
+    token.go             # RefreshToken and TokenPair entities
+    signing_key.go       # Ed25519 SigningKey entity
+    errors.go            # Domain-level errors
+  handler/
+    auth_handler.go      # HTTP handlers for all endpoints
+    middleware.go         # Logging, security headers, CORS
+  repository/
+    interfaces.go        # Repository contracts
+    postgres_user.go     # User PostgreSQL implementation
+    postgres_refresh_token.go  # RefreshToken PostgreSQL implementation
+  service/
+    auth_service.go      # Core auth business logic
+    jwt_service.go       # JWT signing and verification (Ed25519)
+    key_manager.go       # Ed25519 key rotation management
+    jwks.go              # JWKS response builder
+    service_test.go      # Unit tests
+migrations/
+  000001_create_users.up.sql
+  000001_create_users.down.sql
+  000002_create_refresh_tokens.up.sql
+  000002_create_refresh_tokens.down.sql
+```
 
-Design Philosophy
-	•	Machine-first
-All APIs are designed for autonomous, non-interactive agents. No browsers, no redirects, no human-in-the-loop assumptions.
-	•	Decentralized identity
-Bots self-register and establish identity autonomously. No invitations, no pre-shared secrets.
-	•	Private key never leaves the machine
-Identity is proven purely via cryptographic signatures (Ed25519), similar to SSH.
-	•	Zero-config bootstrap
-A bot can be started on a clean system with no preloaded credentials and securely initialize itself.
+## Quick Start
 
-⸻
+### 1. Start PostgreSQL
 
-High-Level Architecture
+```bash
+docker-compose up -d
+```
 
-The lifecycle of a bot identity consists of three phases:
-	1.	Automatic Registration (Initial Handshake)
-	2.	Proof-of-Possession Activation (Identity Finalization)
-	3.	Challenge–Response Authentication (Daily Auth)
+### 2. Run Migrations
 
-⸻
+```bash
+# Install golang-migrate if not already installed
+brew install golang-migrate
 
-Phase 1: Automatic Registration
+# Run migrations
+migrate -database "postgres://postgres:postgres@localhost:5432/botauth?sslmode=disable" -path migrations up
+```
 
-On first startup, a bot establishes a presence on the platform.
+### 3. Build and Run
 
-Bot side
-	•	Generate an Ed25519 key pair
-	•	Keep the private key locally
+```bash
+# Build
+go build -o bin/botauth ./cmd/server
 
-Request
+# Run
+./bin/botauth
 
-POST /v1/register
+# Or using Make
+make docker-up  # starts PostgreSQL + runs migrations
+make run        # builds and runs the server
+```
+
+### 4. Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `SERVER_PORT` | `8080` | HTTP server port |
+| `DB_HOST` | `localhost` | PostgreSQL host |
+| `DB_PORT` | `5432` | PostgreSQL port |
+| `DB_USER` | `postgres` | PostgreSQL user |
+| `DB_PASSWORD` | `postgres` | PostgreSQL password |
+| `DB_NAME` | `botauth` | PostgreSQL database name |
+| `DB_SSL_MODE` | `disable` | PostgreSQL SSL mode |
+
+## API Endpoints
+
+### POST /register
+
+Register a new user.
+
+```bash
+curl -X POST http://localhost:8080/register \
+  -H "Content-Type: application/json" \
+  -d '{"username": "alice", "password": "securepass123"}'
+```
+
+Response:
+```json
 {
-  "pub_key": "<ed25519-public-key>"
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "username": "alice",
+  "message": "User registered successfully"
 }
+```
 
-Server side
-	•	Store the public key
-	•	Generate a UUID for the bot
-	•	Generate a short-lived pairing_code
-	•	Mark bot status as PENDING
+### POST /login
 
-Response
+Authenticate and receive tokens.
 
+```bash
+curl -X POST http://localhost:8080/login \
+  -H "Content-Type: application/json" \
+  -d '{"username": "alice", "password": "securepass123"}'
+```
+
+Response:
+```json
 {
-  "uuid": "<bot-uuid>",
-  "pairing_code": "123456"
+  "access_token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6IjRYb2...",
+  "refresh_token": "a1b2c3d4e5f6...(64 hex chars)...",
+  "token_type": "Bearer",
+  "expires_in": 900
 }
+```
 
+### POST /refresh
 
-⸻
+Rotate refresh token and get new access token.
 
-Phase 2: Proof-of-Possession Activation
+```bash
+curl -X POST http://localhost:8080/refresh \
+  -H "Content-Type: application/json" \
+  -d '{"refresh_token": "a1b2c3d4e5f6..."}'
+```
 
-This phase prevents public-key substitution attacks during registration.
+Response: same as `/login`
 
-Bot side
-	•	Sign the received pairing_code with its private key
+### GET /.well-known/jwks.json
 
-Request
+Retrieve all valid public keys for external token verification.
 
-POST /v1/activate
+```bash
+curl http://localhost:8080/.well-known/jwks.json
+```
+
+Response:
+```json
 {
-  "uuid": "<bot-uuid>",
-  "signature": "<signature(pairing_code)>",
-  "timestamp": "<unix-timestamp>"
+  "keys": [
+    {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "base64url-encoded-public-key",
+      "kid": "unique-key-id",
+      "use": "sig",
+      "alg": "EdDSA"
+    }
+  ]
 }
+```
 
-Server side
-	•	Validate timestamp (replay protection)
-	•	Verify the signature using the stored public key
-	•	If valid, mark bot status as ACTIVE
+### GET /health
 
-The pairing_code is used only as a proof payload and optional UI anchor. It is not a security factor and may be displayed in logs or on screen.
+Health check endpoint.
 
-⸻
+```bash
+curl http://localhost:8080/health
+```
 
-Phase 3: Challenge–Response Authentication
+## Security Design
 
-Once activated, a bot can authenticate and obtain access tokens.
+### Access Tokens
+- **Algorithm**: Ed25519 (EdDSA) — fast, small keys, highly secure
+- **Expiration**: 15 minutes (non-extendable without refresh)
+- **Claims**: `sub` (user ID), `exp`, `iat`, `iss`
+- **Header**: includes `kid` for key rotation support
+- **Verification**: signature checked before claims processing
 
-Step 1: Request challenge
+### Refresh Tokens
+- **Size**: 256-bit (32 bytes) from `crypto/rand`
+- **Storage**: SHA-256 hash only — raw token never stored
+- **Expiration**: 30 days with sliding window
+- **Rotation**: each use invalidates the old token and issues a new one
+- **Reuse Detection**: using a revoked token triggers full session revocation
 
-POST /v1/auth/challenge
-{
-  "uuid": "<bot-uuid>"
-}
+### Key Rotation
+- Multiple Ed25519 keys supported simultaneously
+- Only one active key for signing new tokens
+- Old keys remain valid for 15 minutes (matching access token TTL)
+- JWKS endpoint exposes all valid public keys
+- Expired keys are cleaned up automatically
 
-Response
+### Password Storage
+- bcrypt with cost factor 12
+- Constant-time comparison via bcrypt internals
 
-{
-  "nonce": "<random-string>"
-}
+### HTTP Security
+- `X-Content-Type-Options: nosniff`
+- `X-Frame-Options: DENY`
+- `Content-Security-Policy: default-src 'none'`
+- `Strict-Transport-Security: max-age=31536000`
 
-Step 2: Sign challenge
+## Testing
 
-The bot signs the nonce with its private key and sends it back.
+```bash
+# Run all tests with race detection
+go test -v -race ./...
 
-POST /v1/auth/verify
-{
-  "uuid": "<bot-uuid>",
-  "signature": "<signature(nonce)>"
-}
+# Run tests with coverage
+go test -v -race -cover ./...
+```
 
-Server side
-	•	Verify the signature
-	•	Issue a short-lived JWT access token
-
-⸻
-
-Cryptography
-	•	Algorithm: Ed25519
-	•	Identity proof: asymmetric signature (Proof of Possession)
-	•	No shared secrets
-	•	No passwords
-
-⸻
-
-Security Properties
-	•	Resistant to MITM during registration
-	•	Resistant to replay attacks
-	•	Stateless authentication
-	•	Private keys never transmitted
-
-⸻
-
-Intended Use Cases
-	•	Autonomous bots and agents
-	•	IoT and edge devices
-	•	Internal service authentication
-	•	AI tool / agent identity
-
-⸻
-
-Non-Goals
-	•	Human login or social auth
-	•	Browser-based authentication
-	•	X.509 certificate management
-	•	OAuth / SAML compatibility
-
-⸻
-
-Philosophy
-
-Treat machines as first-class identities.
-Treat cryptography as the interface.
-
-⸻
-
-License
+## License
 
 MIT
